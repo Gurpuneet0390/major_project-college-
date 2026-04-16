@@ -1,0 +1,233 @@
+\documentclass[conference,a4paper]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{url}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=black,
+  citecolor=black,
+  urlcolor=blue
+}
+
+\title{Confidence-Gated Agricultural Diagnostics via Retrieval-Augmented Vision}
+
+\author{
+\IEEEauthorblockN{Author Name(s) Placeholder}
+\IEEEauthorblockA{
+Affiliation Placeholder\\
+City, Country\\
+email@domain.com
+}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This paper presents \textit{Confidence-Gated Agricultural Diagnostics via Retrieval-Augmented Vision}, a notebook-first diagnostic system that combines computer vision, symbolic retrieval, and large language model generation for plant disease support. The system is motivated by a practical failure mode in agricultural AI: image classifiers can produce plausible but unsafe labels, while free-form language models can generate fluent but weakly grounded advice. Our design addresses this by placing a retrieval-and-validation layer between vision and generation. A PlantVillage-trained EfficientNetB0 predicts one of 38 disease classes from a leaf image, after which a confidence gate rejects low-certainty image predictions. The surviving label is normalized into host, symptom, and location signals and matched against 121{,}370 active EPPO codes stored in a local SQLite database. The best candidate is then validated against EPPO facts retrieved from the official API before a Groq-hosted \texttt{openai/gpt-oss-120b} model produces a farmer-facing explanation, treatment summary, and prevention guidance. We describe the system architecture, normalization strategy, confidence-gated retrieval, and practical error analyses that motivated the current design. In particular, we show how stricter symptom-aware validation resolves disease mismatches such as \textit{Grape Black rot}, where host-only overlap previously allowed the wrong EPPO code to pass. The resulting system is not framed as a replacement for expert plant pathology, but as a practical decision-support layer that prioritizes verified matches and refusal over ungrounded certainty.
+\end{abstract}
+
+\begin{IEEEkeywords}
+plant disease diagnosis, retrieval-augmented generation, computer vision, agricultural AI, confidence gating, EPPO
+\end{IEEEkeywords}
+
+\section{Introduction}
+Plant disease diagnosis is an attractive application area for applied artificial intelligence because visible symptoms often provide strong cues while agricultural decisions depend on timely intervention. However, diagnostic support in agriculture is unusually sensitive to false confidence. A visually plausible label may still map to the wrong pathogen, and a fluent recommendation may still be agronomically inappropriate. In practice, this means that standard image classification alone is not enough, and standard large language model generation alone is not safe enough.
+
+This work addresses that gap with a hybrid system that explicitly separates three functions: perception, verification, and explanation. First, a convolutional image classifier predicts a disease label from a leaf image. Second, a retrieval layer checks whether that label is supported by structured plant health records from the EPPO Global Database. Third, a large language model translates the verified match into an actionable answer for farmers and gardeners. The central design principle is that explanation should only occur after a disease label survives explicit confidence gates.
+
+The resulting system, GreenRetrieval, is implemented as a self-contained Google Colab notebook. This implementation choice is practical rather than incidental: the project is designed for reproducibility, teaching, and rapid demonstration under modest compute constraints. The current build uses a PlantVillage-based training setup with 38 classes, 43{,}442 training images, and 10{,}861 validation images in the Colab workflow. The knowledge layer uses a local SQLite mirror of EPPO codes together with API retrieval for \texttt{overview}, \texttt{names}, and \texttt{hosts}. The generation layer uses \texttt{openai/gpt-oss-120b} through Groq for low-latency structured responses.
+
+The paper makes three contributions. First, it introduces a confidence-gated end-to-end architecture for agricultural diagnostics that couples image prediction with symbolic disease verification. Second, it develops a normalization and retrieval strategy tailored to disease labels, including host aliases, symptom-location separation, and PlantVillage-specific canonicalization. Third, it documents concrete failure modes and their remedies, showing how retrieval-aware validation improves reliability without removing the practical value of natural-language guidance.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig1.png}
+\caption{Overall system pipeline showing the end-to-end flow from leaf image input to farmer-facing output, including the two confidence gates and the EPPO verification layer.}
+\label{fig:pipeline}
+\end{figure}
+
+\section{Related Work}
+Recent work in plant disease diagnosis has demonstrated the usefulness of curated image corpora such as PlantVillage for training deep learning models capable of recognizing visible crop disease patterns \cite{hughes2015plantvillage}. In parallel, convolutional architectures such as EfficientNet have shown strong transfer and deployment performance by balancing model size and accuracy under constrained compute \cite{tan2019efficientnet}. These developments make image-based plant disease prediction feasible in educational and prototyping settings.
+
+Yet image classification and diagnosis are not the same task. A vision model predicts among its training labels, whereas agricultural reasoning must account for taxonomy, nomenclature, host specificity, and mismatch risk. Retrieval-augmented generation (RAG) provides a natural architectural lens here: rather than asking a language model to store all domain knowledge parametrically, one can retrieve external knowledge and condition generation on it \cite{lewis2020rag}. In knowledge-intensive NLP, this reduces unsupported factual generation. In agriculture, the same principle is valuable because diagnosis carries action costs.
+
+Unlike document-centric RAG systems, our retrieval stage is not based on dense textual retrieval over passages. Instead, it operates over structured taxonomic names and host metadata from EPPO. This makes the pipeline closer to a symbolic verification architecture than to a general-purpose semantic search engine. The approach also differs from end-to-end plant disease chatbots: the system does not generate from raw image captions or unconstrained textual summaries, but from a candidate disease identity that must first survive confidence gating.
+
+\section{System Overview}
+GreenRetrieval is organized as a two-part pipeline: a vision front end and a retrieval-augmented reasoning back end. The CV subsystem predicts a PlantVillage class from a leaf image. This prediction is converted from its dataset naming convention into a natural-language label, such as \texttt{Grape\_\_\_Black\_rot} to \texttt{Grape Black rot}. A confidence threshold of 50\% is used to reject weak image predictions before any retrieval is attempted.
+
+The RAG subsystem begins from the formatted label rather than from the raw image. The label is normalized into a symbolic structure containing (i) a host candidate, (ii) symptom candidates, and (iii) location terms. These features are used in a local SQLite retrieval step over active EPPO codes. The top candidate is then checked against live or cached EPPO facts. Only after validation does the language model generate a final structured answer.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig2.png}
+\caption{Vision subsystem context showing the dataset summary and class distribution for the 38 PlantVillage classes used in training and validation.}
+\label{fig:cvdata}
+\end{figure}
+
+\section{Normalization and Retrieval Design}
+\subsection{Label normalization}
+The normalization stage is designed for disease labels rather than arbitrary user text. Generic stop words such as \textit{of}, \textit{the}, and \textit{crop} are removed, while biologically meaningful location terms such as \textit{leaf} and \textit{stem} are preserved separately. The first meaningful token is treated as the host prior, and the remaining disease-bearing tokens become symptom candidates.
+
+The latest implementation also includes a small label-canonicalization layer to handle PlantVillage naming irregularities. Examples include collapsing repeated host words (\texttt{Apple Apple scab} $\rightarrow$ \texttt{Apple scab}), rewriting parenthesized class names into simpler forms (\texttt{Orange Haunglongbing (Citrus greening)} $\rightarrow$ \texttt{Orange citrus greening}), and handling virus and spot labels that otherwise pollute the symptom set with redundant tokens.
+
+Host aliasing is another important detail. In plant health nomenclature, the same host may appear under different surface forms such as \textit{grape} and \textit{grapevine}, or \textit{orange} and \textit{citrus}. The current normalizer therefore expands a small host alias map before matching.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig3.png}
+\caption{Normalization examples showing raw PlantVillage labels, their canonicalized forms, and the extracted host, symptom, and location tokens.}
+\label{fig:normalization}
+\end{figure}
+
+\subsection{Candidate scoring}
+Retrieval is performed over the EPPO SQLite mirror. The database contains 121{,}370 active EPPO codes in the current project snapshot and is queried with SQL \texttt{LIKE} filters over the \texttt{t\_names} table. For each EPPO code and datatype pair, the system keeps the strongest matching name and computes a composite score:
+\begin{equation}
+S(c,q)=\min\left(r_o + b_h + b_s + b_p + b_{\ell} + b_d,\ 1.5\right),
+\end{equation}
+where $r_o$ is the normalized token overlap ratio, $b_h$ is a host bonus, $b_s$ is a symptom-overlap bonus, $b_p$ is a phrase-match bonus for disease expressions such as \textit{black rot}, $b_{\ell}$ is a location bonus, and $b_d$ prefers authoritative datatypes such as GAF over broader aggregate types such as SFT.
+
+This formulation was introduced after empirical failure analysis showed that host-only overlap was too permissive. A label like \textit{Grape Black rot} could previously be pulled toward a generic grape rot record because \textit{grape} matched strongly while symptom evidence remained weak. The revised score emphasizes disease-bearing tokens rather than only total overlap.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig4.png}
+\caption{Retrieval behavior showing top EPPO candidates and scores for representative disease labels, illustrating the improvement after the symptom-aware scoring revision.}
+\label{fig:retrieval}
+\end{figure}
+
+\section{Validation and Refusal Logic}
+The system uses four refusal points: one at the vision stage and three in the retrieval stage. The design is intentionally refusal-aware: low-certainty cases stop early rather than being forced into a generated answer. Validation is stricter than naive token overlap. The current rule requires host alignment and symptom support from EPPO facts. For multi-token diseases such as \textit{black rot}, the validator expects more than one disease-bearing token to match. It also rejects negated aliases such as \textit{false black rot} or \textit{faux black rot}, which are especially important when EPPO records contain confusing near-synonyms.
+
+This stricter validator also supports fallback search. If the top-ranked EPPO candidate fails validation, the system checks the next-best candidates that remain above the retrieval threshold. This is a pragmatic compromise: the ranker remains approximate, but the final returned code is less dependent on the first retrieval decision.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig5.png}
+\caption{Confidence gating and refusal logic showing how cases are filtered across the CV confidence gate, retrieval threshold, EPPO fetch, and semantic validation stages.}
+\label{fig:gates}
+\end{figure}
+
+\section{Implementation Details}
+The project is implemented as a Google Colab notebook rather than a modular Python package. Although this limits software-engineering elegance, it substantially lowers the cost of reproduction and demonstration. The notebook includes:
+\begin{itemize}[leftmargin=1.2em]
+  \item PlantVillage data loading and preprocessing,
+  \item EfficientNetB0 training or model loading,
+  \item image inference and label formatting,
+  \item SQLite setup for EPPO code retrieval,
+  \item Colab secret loading for EPPO and Groq credentials,
+  \item a self-contained RAG cell with statistics and caching.
+\end{itemize}
+
+The current dependency profile is lightweight: \texttt{groq}, \texttt{requests}, and \texttt{tqdm} are the core Python packages outside the TensorFlow stack used by the vision section. EPPO API requests are rate-limited with a 200 ms delay and retried with exponential backoff. The default cache is written under \texttt{/content/.eppo\_cache} in Colab, which works within a runtime session; moving the cache to Google Drive would make it persistent across notebook restarts.
+
+Table~\ref{tab:system} summarizes the current implementation settings.
+
+\begin{table}[t]
+\caption{Current system configuration in the notebook implementation.}
+\label{tab:system}
+\centering
+\begin{tabular}{p{0.40\columnwidth} p{0.50\columnwidth}}
+\toprule
+Component & Setting \\
+\midrule
+Vision backbone & EfficientNetB0 \\
+PlantVillage classes & 38 \\
+Training split & 43{,}442 images \\
+Validation split & 10{,}861 images \\
+EPPO knowledge source & SQLite + EPPO API \\
+Active EPPO codes & 121{,}370 \\
+CV gate & 0.50 \\
+RAG retrieval threshold & 0.45 \\
+LLM backend & Groq \\
+LLM model & \texttt{openai/gpt-oss-120b} \\
+Generation temperature & 0.3 \\
+EPPO cache endpoints & overview, names, hosts \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Qualitative Evaluation and Error Analysis}
+The present paper emphasizes system behavior and failure remediation rather than claiming a fully benchmarked field study. Nevertheless, qualitative analysis already reveals why the confidence-gated architecture matters.
+
+\subsection{Failure mode: host-only semantic leakage}
+An earlier version of the system allowed labels such as \textit{Rice leaf blast} to pass validation if any one token overlapped with EPPO facts. In practice, the host token \textit{rice} was enough to validate unrelated rice diseases. This is unsafe because the disease-bearing token \textit{blast} is the key diagnostic signal. The revised validator fixes this by separating host and symptom evidence.
+
+\subsection{Failure mode: wrong EPPO code for grape black rot}
+The most instructive example is \textit{Grape Black rot}. In the previous pipeline, the retrieval stage could return an incorrect grape-associated rot record, and the language model would then state in its own confirmation section that the match was wrong. This revealed a mismatch between generation and retrieval confidence: the model could notice a semantic error that the validator had missed.
+
+After the normalization and validation revisions, \textit{Grape Black rot} is handled more robustly. The system now canonicalizes the label, uses host aliases such as \textit{grape} and \textit{grapevine}, requires symptom evidence for \textit{black rot}, and blocks negated forms such as \textit{faux black rot}. This reduces the chance of returning the wrong EPPO code while preserving the usefulness of the generated explanation.
+
+\subsection{Representative case studies}
+Table~\ref{tab:cases} summarizes representative examples from the current design discussion.
+
+\begin{table*}[t]
+\caption{Representative diagnostic behaviors in the current system.}
+\label{tab:cases}
+\centering
+\begin{tabular}{p{0.20\textwidth} p{0.18\textwidth} p{0.20\textwidth} p{0.30\textwidth}}
+\toprule
+Input label & Earlier risk & Current behavior & Reason for improvement \\
+\midrule
+Grape Black rot & Wrong grape rot code could pass & Correct disease semantics prioritized; false black-rot aliases blocked & Host aliasing, phrase match, symptom-aware validation \\
+Rice leaf blast & Host-only overlap validated unrelated rice diseases & Blast semantics now required & Host and symptom evidence separated \\
+Orange Haunglongbing (Citrus greening) & Orange/citrus host mismatch weakened retrieval & Better host alignment & PlantVillage aliasing plus orange--citrus mapping \\
+Tomato Tomato mosaic virus & Repeated host token polluted symptom set & Cleaner normalized representation & Deduplicated tokens and host-word cleanup \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig6.png}
+\caption{End-to-end case study showing a representative successful run with the uploaded leaf image, CV prediction table, final EPPO code, and generated farmer-facing answer.}
+\label{fig:case-study}
+\end{figure}
+
+\section{Discussion}
+The system should not be interpreted as a finished agronomic decision engine. Its current strength lies in architecture rather than exhaustive validation. The confidence-gated design meaningfully improves reliability over either pure CV classification or direct language generation, but several limits remain.
+
+First, the vision model is trained on PlantVillage, which is a curated image dataset rather than a broad field capture benchmark. This means the classifier is useful for controlled demonstrations and prototyping, but not yet validated as a robust field-deployment model. Second, the EPPO retrieval layer is symbolic and lightweight rather than deeply semantic. This is deliberate for transparency and reproducibility, but it may still leave strain-level or subtype-level ambiguity unresolved, particularly for virus classes. Third, the generated answer is best described as \textit{EPPO-verified and LLM-written}: the disease identity is checked against EPPO, but the treatment and prevention explanation is generated for usability rather than copied from a structured intervention ontology.
+
+These constraints suggest a practical interpretation of the system. It is best viewed as a confidence-aware support tool that helps non-experts translate an image into a verified disease identity and a readable action summary, while preserving the option to refuse uncertain cases.
+
+\section{Conclusion}
+This paper described Confidence-Gated Agricultural Diagnostics via Retrieval-Augmented Vision, a hybrid diagnostic pipeline that connects plant disease image classification to symbolic EPPO verification and farmer-facing language generation. The central design decision is to gate every stage that carries meaningful uncertainty. Instead of allowing an image label to flow directly into a generated answer, the system requires a chain of agreement across visual confidence, label normalization, retrieval strength, and EPPO-backed semantic validation.
+
+The present implementation is modest in infrastructure but strong in practical structure. It runs in a Colab notebook, uses a local SQLite knowledge base, and relies on an external LLM endpoint for generation. Despite this lightweight setup, the architecture already addresses several failure modes that commonly weaken applied AI demos: host-only semantic leakage, synonym confusion, mismatched plant/disease aliases, and over-eager generation after weak retrieval.
+
+Future work should focus on quantitative benchmarking, field-image robustness, persistent deployment infrastructure, and a modular codebase suitable for web or mobile applications. Even in its current form, however, the system illustrates an important lesson for agricultural AI: when advice matters, the difference between a plausible answer and a verified answer is architectural, not rhetorical.
+
+\begin{thebibliography}{99}
+
+\bibitem{hughes2015plantvillage}
+D.~P. Hughes and M.~Salath{\'e}, ``An open access repository of images on plant health to enable the development of mobile disease diagnostics,'' \emph{arXiv preprint arXiv:1511.08060}, 2015.
+
+\bibitem{tan2019efficientnet}
+M.~Tan and Q.~V. Le, ``EfficientNet: Rethinking model scaling for convolutional neural networks,'' in \emph{Proceedings of the 36th International Conference on Machine Learning (ICML)}, 2019, pp. 6105--6114.
+
+\bibitem{lewis2020rag}
+P.~Lewis, E.~Perez, A.~Piktus, F.~Petroni, V.~Karpukhin, N.~Goyal, H.~K{\"u}ttler, M.~Lewis, W.-t. Yih, T.~Rockt{\"a}schel, S.~Riedel, and D.~Kiela, ``Retrieval-augmented generation for knowledge-intensive NLP tasks,'' in \emph{Advances in Neural Information Processing Systems}, vol.~33, 2020, pp. 9459--9474.
+
+\bibitem{eppo}
+European and Mediterranean Plant Protection Organization, ``EPPO Global Database,'' accessed Apr.~2026. [Online]. Available: \url{https://gd.eppo.int}
+
+\bibitem{groq}
+Groq, ``Groq API documentation,'' accessed Apr.~2026. [Online]. Available: \url{https://console.groq.com/docs}
+
+\end{thebibliography}
+
+\end{document}
